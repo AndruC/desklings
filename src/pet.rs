@@ -15,6 +15,81 @@ pub const MIN_NAP: u64 = 600; // once asleep it sleeps at least this long, even 
 /// While you're away (app closed or just not at the computer) needs never drift below this.
 pub const AWAY_FLOOR: f32 = 15.0;
 
+/// An empty stomach, no happiness left, or a poop due with nowhere to put it is a call for
+/// attention. It becomes a care mistake once it has gone unanswered for this many seconds of
+/// you being at the computer (`Presence::Here`); time idle or away doesn't count.
+pub const CALL_SECS: u32 = 600;
+/// A need that climbs back above this ends the call for good: the next time it runs dry is a
+/// new call, with the full time to answer it.
+pub const RECOVERED: f32 = 25.0;
+/// You're at the computer if there's been keyboard or mouse input this recently (seconds).
+pub const HERE_WITHIN: u64 = 60;
+/// No input for this long (screensaver, locked, stepped away) counts as away (seconds).
+pub const AWAY_AFTER: u64 = 600;
+/// Back at the computer, it gives you this long before it goes (seconds).
+pub const SETTLE_SECS: u64 = 180;
+
+/// Whether you're at the computer, judged by how long since the last keyboard or mouse input.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Presence {
+    /// You're using it: calls for attention count down.
+    Here,
+    /// No input for a minute or more (reading, on a call, just got up): life goes on as usual,
+    /// but a call doesn't count down, since you may not have seen it.
+    Idle,
+    /// No input for 10 minutes: it dozes off, its needs drift gently and it holds its poop.
+    Away,
+}
+
+impl Presence {
+    pub fn from_idle(secs: u64) -> Presence {
+        match secs {
+            s if s >= AWAY_AFTER => Presence::Away,
+            s if s >= HERE_WITHIN => Presence::Idle,
+            _ => Presence::Here,
+        }
+    }
+}
+
+/// What it's calling for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Need {
+    Food,
+    Fun,
+    Cleaning,
+}
+
+impl Need {
+    pub fn label(self) -> &'static str {
+        match self {
+            Need::Food => "Hungry: feed it",
+            Need::Fun => "Unhappy: play with it",
+            Need::Cleaning => "Needs cleaning up",
+        }
+    }
+
+    /// The bubble over its head while it calls. The pile shows the "!" too: the poops are in plain sight.
+    pub fn icon(self) -> crate::sprites::Sprite {
+        match self {
+            Need::Food => crate::sprites::MEAT,
+            Need::Fun | Need::Cleaning => crate::sprites::BANG,
+        }
+    }
+}
+
+/// One second of a call for a need at level `need`: `ignored` counts the seconds you've been
+/// here while it was empty. Feeding, playing or a poke stop the count but don't reset it; only
+/// a real recovery does. Returns true the second the call becomes a care mistake (once a call).
+fn call_second(ignored: &mut u32, need: f32, here: bool) -> bool {
+    if need > RECOVERED {
+        *ignored = 0;
+    } else if need <= 0.0 && here && *ignored < CALL_SECS {
+        *ignored += 1;
+        return *ignored == CALL_SECS;
+    }
+    false
+}
+
 // Feeding and playing take a while: what they give (and cost) trickles in over the session.
 // Short and generous enough that keeping up takes under a quarter of each hour (see the
 // `upkeep_leaves_time_to_train` test), leaving most of it for training and battles.
@@ -71,8 +146,12 @@ pub struct Pet {
     pub asleep: bool,
     pub next_poop: u64, // 0 = none pending
     pub mistakes: u32,
-    pub starving: bool, // already counted a care mistake for this empty stomach
-    pub sulking: bool,  // ...or for this bout of misery
+    // Seconds you've been at the computer while it called for you: with an empty stomach, with
+    // no happiness left, and with a poop due and nowhere to put it. A need's count stops at
+    // CALL_SECS, which means the mistake for that call is booked; it resets once the need recovers.
+    pub hungry_for: u32,
+    pub sad_for: u32,
+    pub pile_for: u32,
     pub wins: u32,
     pub losses: u32,
     pub rank: u8,
@@ -112,8 +191,9 @@ impl Pet {
             asleep: false,
             next_poop: 0,
             mistakes: 0,
-            starving: false,
-            sulking: false,
+            hungry_for: 0,
+            sad_for: 0,
+            pile_for: 0,
             wins: 0,
             losses: 0,
             rank: 0,
@@ -197,12 +277,14 @@ impl Pet {
 
     /// One second of life: hunger, happiness and energy drift, sleep, and care mistakes.
     /// `may_doze` is false while it's busy (battling, training) so it finishes before nodding off.
-    /// `away` means you're not at the computer (screensaver, locked, idle): needs drift gently,
-    /// never below 15, the same as when the app is closed, and it doesn't wake up on its own.
-    pub fn live_second(&mut self, now: u64, may_doze: bool, away: bool) -> Sleep {
+    /// Away from the computer, needs drift gently, never below 15, the same as when the app is
+    /// closed, and it doesn't wake up on its own. A need that runs dry only becomes a care
+    /// mistake after CALL_SECS of you being here.
+    pub fn live_second(&mut self, now: u64, may_doze: bool, you: Presence) -> Sleep {
         if self.stage() == Stage::Egg {
             return Sleep::Unchanged;
         }
+        let away = you == Presence::Away;
         if away {
             self.full = (self.full - FULL_RATE * 0.5).max(self.full.min(AWAY_FLOOR));
             self.happy = (self.happy - HAPPY_RATE * 0.5).max(self.happy.min(AWAY_FLOOR));
@@ -232,20 +314,38 @@ impl Pet {
             }
         }
 
-        // Care mistakes: letting it starve or sulk counts once per episode.
-        if self.full <= 0.0 && !self.starving {
-            self.starving = true;
+        // Asleep, it isn't calling (and you couldn't feed or play with it anyway): the count
+        // waits for it to wake up.
+        let here = you == Presence::Here && !self.asleep;
+        if call_second(&mut self.hungry_for, self.full, here) {
             self.mistake();
-        } else if self.full > 25.0 {
-            self.starving = false;
         }
-        if self.happy <= 0.0 && !self.sulking {
-            self.sulking = true;
+        if call_second(&mut self.sad_for, self.happy, here) {
             self.mistake();
-        } else if self.happy > 25.0 {
-            self.sulking = false;
         }
         change
+    }
+
+    /// What it's calling for right now, if anything, and the seconds left to answer: hunger,
+    /// unhappiness, a full pile. With several, the most urgent. Asleep, it isn't calling.
+    pub fn call_left_at(&self, now: u64) -> Option<(Need, u32)> {
+        if self.asleep {
+            return None;
+        }
+        let need = |v: f32, ignored: u32| (v <= 0.0 && ignored < CALL_SECS).then(|| CALL_SECS - ignored);
+        let pile = self.poop_due_at(now) && self.poops.len() >= MAX_POOPS;
+        [
+            (Need::Food, need(self.full, self.hungry_for)),
+            (Need::Fun, need(self.happy, self.sad_for)),
+            (Need::Cleaning, pile.then(|| CALL_SECS.saturating_sub(self.pile_for))),
+        ]
+        .into_iter()
+        .filter_map(|(what, left)| Some((what, left?)))
+        .min_by_key(|&(_, left)| left)
+    }
+
+    pub fn poop_due_at(&self, now: u64) -> bool {
+        self.next_poop != 0 && now >= self.next_poop
     }
 
     /// `secs` seconds of a meal or play session. Returns whether there's still anything to gain
@@ -410,10 +510,9 @@ impl Pet {
     pub fn serialize(&self, x: f32, now: u64) -> String {
         let poops: Vec<String> = self.poops.iter().map(|(x, y)| format!("{x}:{y}")).collect();
         let stats: Vec<String> = self.stats.iter().map(|v| v.to_string()).collect();
-        let flags = self.starving as u8 | (self.sulking as u8) << 1;
         format!(
             "born={}\nspecies={}\nstage_since={}\nstats={}\nfull={}\nhappy={}\nenergy={}\npoops={}\nasleep={}\n\
-             next_poop={}\nmistakes={}\nflags={}\nwins={}\nlosses={}\nrank={}\nrank_wins={}\nseen={}\n\
+             next_poop={}\nmistakes={}\ncalls={},{},{}\nwins={}\nlosses={}\nrank={}\nrank_wins={}\nseen={}\n\
              generation={}\nlife_mod={}\ncare_day={}\nmistakes_mark={}\nwaited={}\nfence={}\nx={}\nsaved={}\n",
             self.born,
             self.species.info().name,
@@ -426,7 +525,9 @@ impl Pet {
             self.asleep as u8,
             self.next_poop,
             self.mistakes,
-            flags,
+            self.hungry_for,
+            self.sad_for,
+            self.pile_for,
             self.wins,
             self.losses,
             self.rank,
@@ -498,10 +599,16 @@ impl Pet {
                 "fence" => p.fence = if v.is_empty() { None } else { Some(val(k, v)?) },
                 "next_poop" => p.next_poop = val(k, v)?,
                 "mistakes" => p.mistakes = val(k, v)?,
+                // Saves from before calls: a flag meant the mistake for that empty need was booked.
                 "flags" => {
                     let f: u8 = val(k, v)?;
-                    p.starving = f & 1 != 0;
-                    p.sulking = f & 2 != 0;
+                    p.hungry_for = if f & 1 != 0 { CALL_SECS } else { 0 };
+                    p.sad_for = if f & 2 != 0 { CALL_SECS } else { 0 };
+                }
+                "calls" => {
+                    let c = v.split(',').map(|n| val::<u32>(k, n)).collect::<Result<Vec<_>, _>>()?;
+                    let [h, s, pile] = c[..] else { return Err(format!("calls= has {} values, not 3", c.len())) };
+                    (p.hungry_for, p.sad_for, p.pile_for) = (h.min(CALL_SECS), s.min(CALL_SECS), pile.min(CALL_SECS));
                 }
                 "wins" => p.wins = val(k, v)?,
                 "losses" => p.losses = val(k, v)?,
@@ -725,8 +832,9 @@ mod tests {
         p.asleep = true;
         p.next_poop = NOW + 99;
         p.mistakes = 2;
-        p.starving = true;
-        p.sulking = true;
+        p.hungry_for = CALL_SECS;
+        p.sad_for = 123;
+        p.pile_for = 45;
         p.wins = 7;
         p.losses = 3;
         p.rank = 2;
@@ -746,7 +854,8 @@ mod tests {
         assert_eq!(a.serialize(123.0, NOW), b.serialize(123.0, NOW));
         // Spot-check fields directly too, in case serialize and parse both forget one.
         assert_eq!((b.species, b.stats, b.wins, b.rank, b.generation), (Species::Mystifur, [70, 50, 60, 90, 140], 7, 2, 4));
-        assert_eq!((b.poops.clone(), b.asleep, b.starving, b.sulking, b.life_mod, b.seen), (vec![(100, 200), (-50, 1300)], true, true, true, -3600, 0b1011));
+        assert_eq!((b.poops.clone(), b.asleep, b.life_mod, b.seen), (vec![(100, 200), (-50, 1300)], true, -3600, 0b1011));
+        assert_eq!((b.hungry_for, b.sad_for, b.pile_for), (CALL_SECS, 123, 45));
         assert_eq!((b.rank_wins, b.mistakes, b.mistakes_mark, b.care_day, b.losses, b.next_poop), (2, 2, 2, 3, 3, NOW + 99));
         assert_eq!(b.fence, Some(-420));
         let no_fence = Pet { fence: None, ..sample() };
@@ -768,29 +877,118 @@ mod tests {
         let mut p = sample();
         p.asleep = false;
         p.energy = DOZE_BELOW - 1.0;
-        assert_eq!(p.live_second(NOW, false, false), Sleep::Unchanged);
+        assert_eq!(p.live_second(NOW, false, Presence::Here), Sleep::Unchanged);
         assert!(!p.asleep);
-        assert_eq!(p.live_second(NOW, true, false), Sleep::FellAsleep);
+        assert_eq!(p.live_second(NOW, true, Presence::Here), Sleep::FellAsleep);
         assert!(p.asleep);
         p.energy = 99.99;
-        assert_eq!(p.live_second(NOW + MIN_NAP, true, false), Sleep::Woke);
+        assert_eq!(p.live_second(NOW + MIN_NAP, true, Presence::Here), Sleep::Woke);
         assert_eq!(p.energy, 100.0);
     }
 
-    #[test]
-    fn starving_is_one_mistake_per_episode() {
+    /// A pet with one need about to run dry and the other comfortably full, no poop, wide awake.
+    fn about_to_run_dry(hungry: bool) -> Pet {
         let mut p = sample();
         p.asleep = false;
-        p.full = 0.001;
-        p.starving = false;
-        let before = p.mistakes;
-        for _ in 0..100 {
-            p.live_second(NOW, true, false);
+        p.energy = 100.0;
+        p.poops.clear();
+        (p.full, p.happy) = if hungry { (0.001, 100.0) } else { (100.0, 0.001) };
+        (p.hungry_for, p.sad_for) = (0, 0);
+        p
+    }
+
+    #[test]
+    fn an_empty_need_is_one_mistake_once_ignored_long_enough() {
+        for hungry in [true, false] {
+            let mut p = about_to_run_dry(hungry);
+            let before = p.mistakes;
+            for _ in 0..CALL_SECS - 1 {
+                p.live_second(NOW, true, Presence::Here);
+            }
+            assert_eq!(p.mistakes, before, "still time to answer (hungry: {hungry})");
+            p.live_second(NOW, true, Presence::Here);
+            assert_eq!(p.mistakes, before + 1, "left unanswered too long (hungry: {hungry})");
+            for _ in 0..CALL_SECS {
+                p.live_second(NOW, true, Presence::Here);
+            }
+            assert_eq!(p.mistakes, before + 1, "one mistake per call (hungry: {hungry})");
+            if hungry { p.full = 50.0 } else { p.happy = 50.0 }
+            p.live_second(NOW, true, Presence::Here);
+            assert_eq!((p.hungry_for, p.sad_for), (0, 0), "a real recovery ends the call");
         }
-        assert_eq!(p.mistakes, before + 1);
-        p.full = 50.0;
-        p.live_second(NOW, true, false);
-        assert!(!p.starving);
+    }
+
+    #[test]
+    fn a_call_only_counts_down_while_you_are_here() {
+        let mut p = about_to_run_dry(true);
+        let before = p.mistakes;
+        for _ in 0..3600 {
+            p.live_second(NOW, false, Presence::Idle);
+        }
+        for _ in 0..8 * 3600 {
+            p.live_second(NOW, false, Presence::Away);
+        }
+        assert_eq!(p.full, 0.0, "away doesn't refill it either");
+        assert_eq!((p.hungry_for, p.mistakes), (0, before), "nobody was here to see it call");
+
+        // A snack or a poke pauses the count; it doesn't buy a fresh ten minutes.
+        p.hungry_for = 300;
+        p.full = 10.0;
+        p.live_second(NOW, false, Presence::Here);
+        assert_eq!(p.hungry_for, 300);
+        p.full = 0.0;
+        p.live_second(NOW, false, Presence::Here);
+        assert_eq!(p.hungry_for, 301);
+    }
+
+    #[test]
+    fn a_sleeping_monster_doesnt_call() {
+        let mut p = about_to_run_dry(true);
+        p.energy = 0.0; // a long nap ahead
+        p.sleep_at(NOW);
+        p.hungry_for = 300;
+        let before = p.mistakes;
+        for s in 1..=2 * CALL_SECS as u64 {
+            p.live_second(NOW + s, true, Presence::Here);
+        }
+        assert!(p.asleep && p.full == 0.0, "still napping, on an empty stomach");
+        assert_eq!((p.hungry_for, p.mistakes), (300, before), "you can't feed it while it sleeps");
+        assert_eq!(p.call_left_at(NOW), None);
+
+        p.asleep = false;
+        p.live_second(NOW + 1, false, Presence::Here);
+        assert_eq!(p.hungry_for, 301, "awake, the call picks up where it left off");
+        assert_eq!(p.call_left_at(NOW), Some((Need::Food, CALL_SECS - 301)));
+    }
+
+    #[test]
+    fn the_call_named_is_the_one_running_out() {
+        let mut p = about_to_run_dry(false);
+        p.full = 10.0; // low, but it's the empty happiness that's calling
+        p.live_second(NOW, false, Presence::Here);
+        assert_eq!(p.call_left_at(NOW).map(|(need, _)| need), Some(Need::Fun));
+
+        (p.full, p.hungry_for, p.sad_for) = (0.0, 100, 300);
+        assert_eq!(p.call_left_at(NOW), Some((Need::Fun, CALL_SECS - 300)), "both calling: the closer one");
+        assert_eq!(Need::Food.icon(), crate::sprites::MEAT);
+    }
+
+    #[test]
+    fn presence_comes_from_time_since_the_last_input() {
+        assert_eq!(Presence::from_idle(0), Presence::Here);
+        assert_eq!(Presence::from_idle(HERE_WITHIN - 1), Presence::Here);
+        assert_eq!(Presence::from_idle(HERE_WITHIN), Presence::Idle);
+        assert_eq!(Presence::from_idle(AWAY_AFTER - 1), Presence::Idle);
+        assert_eq!(Presence::from_idle(AWAY_AFTER), Presence::Away);
+    }
+
+    #[test]
+    fn saves_from_before_calls_keep_their_booked_mistakes() {
+        let text = sample().serialize(0.0, NOW).replace(&format!("calls={CALL_SECS},123,45"), "flags=2");
+        let (p, _) = Pet::parse(&text, NOW).unwrap();
+        assert_eq!((p.hungry_for, p.sad_for, p.pile_for), (0, CALL_SECS, 0), "sulking already counted");
+        let clamped = sample().serialize(0.0, NOW).replace(&format!("calls={CALL_SECS},123,45"), "calls=99999,1,2");
+        assert_eq!(Pet::parse(&clamped, NOW).unwrap().0.hungry_for, CALL_SECS);
     }
 
     #[test]
@@ -863,6 +1061,8 @@ saved={NOW}
             ("full=42.5", "full=NaN"),
             ("wins=7", "wins=seven"),
             ("asleep=1", "asleep=yes"),
+            ("calls=600,123,45", "calls=600,123"),
+            ("calls=600,123,45", "calls=600,-1,45"),
             ("poops=100:200,-50:1300", "poops=100:200,-50"),
         ] {
             assert!(Pet::parse(&text.replace(from, to), NOW).is_err(), "{to} should be rejected");
@@ -920,9 +1120,9 @@ saved={NOW}
         p.asleep = false;
         p.energy = 100.0;
         p.sleep_at(NOW);
-        assert_eq!(p.live_second(NOW + 1, true, false), Sleep::Unchanged, "mustn't pop awake at once");
+        assert_eq!(p.live_second(NOW + 1, true, Presence::Here), Sleep::Unchanged, "mustn't pop awake at once");
         assert!(p.asleep);
-        assert_eq!(p.live_second(NOW + MIN_NAP, true, false), Sleep::Woke);
+        assert_eq!(p.live_second(NOW + MIN_NAP, true, Presence::Here), Sleep::Woke);
     }
 
     #[test]
@@ -982,7 +1182,7 @@ saved={NOW}
         p.sleep_at(NOW);
         let (mut q, _) = Pet::parse(&p.serialize(0.0, NOW), NOW + 1).unwrap();
         assert!(q.asleep);
-        assert_eq!(q.live_second(NOW + 2, true, false), Sleep::Unchanged, "mustn't wake the moment it's loaded");
+        assert_eq!(q.live_second(NOW + 2, true, Presence::Here), Sleep::Unchanged, "mustn't wake the moment it's loaded");
     }
 
     /// A fresh, empty folder for one test.
@@ -1102,20 +1302,6 @@ Gen 9 · Nobodymon (Rookie) · stats 1/2/3/4/5 (total 15) #1
     }
 
     #[test]
-    fn sulking_is_one_mistake_per_episode() {
-        let mut p = sample();
-        p.asleep = false;
-        p.full = 100.0;
-        p.happy = 0.001;
-        p.sulking = false;
-        let before = p.mistakes;
-        for _ in 0..100 {
-            p.live_second(NOW, true, false);
-        }
-        assert_eq!(p.mistakes, before + 1);
-    }
-
-    #[test]
     fn needs_drain_at_the_documented_rates() {
         let fresh = || {
             let mut p = sample();
@@ -1131,7 +1317,7 @@ Gen 9 · Nobodymon (Rookie) · stats 1/2/3/4/5 (total 15) #1
         let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
         let drop = |p: &mut Pet| {
             let (f, h, e) = (p.full, p.happy, p.energy);
-            p.live_second(NOW, false, false);
+            p.live_second(NOW, false, Presence::Here);
             (f - p.full, h - p.happy, e - p.energy)
         };
 

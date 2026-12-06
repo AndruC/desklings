@@ -39,8 +39,6 @@ fn ch() -> i32 {
     LH * scale()
 }
 const TICK_MS: u32 = 100;
-/// No keyboard or mouse input for this long (screensaver, locked, stepped away) counts as away.
-const AWAY_AFTER_MS: u32 = 10 * 60 * 1000;
 
 /// Posted to the buddy window when its lifespan runs out, so the farewell box opens outside the tick.
 const WM_RETIRE: u32 = WM_APP + 1;
@@ -303,11 +301,15 @@ fn work_area(hwnd: HWND) -> RECT {
     }
 }
 
-/// Nobody has touched the keyboard or mouse for a while.
-fn user_away() -> bool {
+/// Whether you're at the computer, from how long since the last keyboard or mouse input. If
+/// Windows can't say, assume you're here.
+fn presence() -> Presence {
     unsafe {
         let mut lii = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-        GetLastInputInfo(&mut lii) != 0 && GetTickCount().wrapping_sub(lii.dwTime) >= AWAY_AFTER_MS
+        if GetLastInputInfo(&mut lii) == 0 {
+            return Presence::Here;
+        }
+        Presence::from_idle((GetTickCount().wrapping_sub(lii.dwTime) / 1000) as u64)
     }
 }
 
@@ -372,7 +374,7 @@ impl App {
         // Timers drift and stop while the PC sleeps, so run per-second logic off the clock.
         let t = now();
         if t != self.last_second {
-            let ev = self.game.advance(self.last_second, t, self.on_ground(), user_away());
+            let ev = self.game.advance(self.last_second, t, self.on_ground(), presence());
             self.last_second = t;
             self.handle(ev);
             if t >= self.last_save + 60 || t < self.last_save {
@@ -680,6 +682,9 @@ impl App {
         let blink = (f / 5) % 2 == 0;
         let p = &g.pet;
         let needy = info.stage != Stage::Egg && blink;
+        // What it's calling for comes first: hunger mustn't hide an unhappiness call that's
+        // running out.
+        let calling = p.call_left_at(now()).map(|(need, _)| need.icon());
         let icon = match g.act {
             _ if result_icon.is_some() => result_icon,
             _ if asleep => Some(ZZZ),
@@ -688,6 +693,7 @@ impl App {
             Act::Eat => Some(MEAT),
             Act::Joy => Some(HEART),
             Act::Train(d) => Some(d.icon()),
+            _ if needy && calling.is_some() => calling,
             _ if needy && p.full < 25.0 => Some(MEAT),
             _ if needy && (p.happy < 25.0 || p.poops.len() >= 2) => Some(BANG),
             _ => None,

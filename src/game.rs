@@ -131,6 +131,8 @@ pub struct Game {
     /// Retired monsters that may come back for a rematch; the shell fills this from the Hall of Fame.
     pub rivals: Vec<Rival>,
     dozed_while_away: bool, // it nodded off because you left; it wakes when you're back
+    /// You weren't here as of the last second (away, or the app or PC wasn't running).
+    was_away: bool,
     rng: Rng,
 }
 
@@ -148,6 +150,7 @@ impl Game {
             evo_flash: 0,
             rivals: Vec::new(),
             dozed_while_away: false,
+            was_away: true, // the app is just starting, so you're arriving
             rng: Rng(seed | 1),
         };
         g.greet(); // it may have waited for you while the app was closed
@@ -202,7 +205,7 @@ impl Game {
     /// Moves the game from clock time `last` to `now`. A short gap is replayed second by second;
     /// a long one (PC asleep, clock jumped) counts as time away; a clock that went backwards is
     /// no time at all.
-    pub fn advance(&mut self, last: u64, now: u64, standing: bool, away: bool) -> Vec<Event> {
+    pub fn advance(&mut self, last: u64, now: u64, standing: bool, you: Presence) -> Vec<Event> {
         let gap = now.saturating_sub(last);
         if gap > CATCH_UP_LIMIT {
             let before = self.news.clone();
@@ -215,7 +218,8 @@ impl Game {
             self.pet.catch_up(gap);
             self.pet.review_day(now); // credit the days away first...
             self.pet.welcome_back(last, now); // ...then see whether it still needed to wait
-            ev.extend(self.second(now, standing, away));
+            self.was_away = true;
+            ev.extend(self.second(now, standing, you));
             let happened = if self.news != before { std::mem::take(&mut self.news) } else { String::new() };
             self.greet();
             // Keep anything else that happened on return (e.g. it evolved) alongside the greeting.
@@ -224,14 +228,20 @@ impl Game {
             }
             return ev;
         }
-        (1..=gap).flat_map(|s| self.second(last + s, standing, away)).collect()
+        (1..=gap).flat_map(|s| self.second(last + s, standing, you)).collect()
     }
 
     /// Once per second of clock time. `standing` says it's on the ground and not being held,
-    /// which evolving, retiring and pooping wait for. `away` says nobody's at the computer: it
-    /// dozes off, its needs drift gently, and it saves its poop for when you're back.
-    pub fn second(&mut self, now: u64, standing: bool, away: bool) -> Vec<Event> {
+    /// which evolving, retiring and pooping wait for. `you` says whether you're at the computer:
+    /// while you're away it dozes off, its needs drift gently, and it saves its poop for when
+    /// you're back; only while you're here does a call for attention count towards a mistake.
+    pub fn second(&mut self, now: u64, standing: bool, you: Presence) -> Vec<Event> {
         let mut ev = Vec::new();
+        let away = you == Presence::Away;
+        if std::mem::replace(&mut self.was_away, away) && !away && self.pet.next_poop != 0 {
+            // Just back: give it (and you) a moment before it goes.
+            self.pet.next_poop = self.pet.next_poop.max(now + SETTLE_SECS);
+        }
         if let Some(next) = self.due_evolution(now, standing) {
             self.evolve(next, now, &mut ev);
         }
@@ -249,7 +259,7 @@ impl Game {
             self.pet.asleep = false; // you're back
             self.set_act(Act::Joy, 15);
         }
-        match self.pet.live_second(now, !busy, away) {
+        match self.pet.live_second(now, !busy, you) {
             Sleep::Woke => self.set_act(Act::Joy, 15),
             // Reactions don't tick while asleep, so drop any pending one or it sticks.
             Sleep::FellAsleep => self.set_act(Act::Idle, 20),
@@ -270,14 +280,22 @@ impl Game {
                 self.dir = -self.dir;
             }
         }
-        let poop_due = self.pet.next_poop != 0 && now >= self.pet.next_poop;
-        if poop_due && standing && !away && self.battle.is_none() {
-            self.pet.next_poop = 0;
+        if self.pet.poop_due_at(now) && standing && !away && self.battle.is_none() {
             if self.pet.poops.len() >= MAX_POOPS {
-                // Nowhere left to go: that's on you.
-                self.pet.mistake();
-                self.pet.happy = (self.pet.happy - 10.0).max(0.0);
+                // Nowhere left to go: it holds on and calls for you to clean up. Left too long,
+                // it can't wait any more, and that's on you. Asleep, it just holds on.
+                if you == Presence::Here && !self.pet.asleep {
+                    self.pet.pile_for += 1;
+                }
+                if self.pet.pile_for >= CALL_SECS {
+                    self.pet.next_poop = 0;
+                    self.pet.pile_for = 0;
+                    self.pet.mistake();
+                    self.pet.happy = (self.pet.happy - 10.0).max(0.0);
+                }
             } else {
+                self.pet.next_poop = 0;
+                self.pet.pile_for = 0;
                 ev.push(Event::Poop);
                 let reacting = matches!(self.act, Act::Joy | Act::Show(_) | Act::Eat);
                 if !self.pet.asleep && !self.training() && !reacting {
@@ -681,6 +699,9 @@ impl Game {
             if let Act::Train(d) = self.act {
                 lines.push(format!("Training: {}…\t{} left", d.name(), duration(self.act_t as u64)));
             }
+            if let Some((need, left)) = p.call_left_at(now) {
+                lines.push(format!("⚠ {}\t{} to answer", need.label(), duration(left as u64)));
+            }
             lines.push(format!("Care mistakes\t{}", p.mistakes));
             let life = if p.elderly_at(now) { "Twilight years" } else { "Lifespan" };
             lines.push(format!("Gen {} · {life}\t~{} left", p.generation, duration(p.life_left_at(now))));
@@ -770,8 +791,9 @@ pub fn duration(secs: u64) -> String {
 fn lifespan_text(p: &Pet, now: u64) -> String {
     let left = duration(p.life_left_at(now));
     let tip = "Each mistake-free day adds half a day (days with the app closed count too); care mistakes and \
-               training while tired take time away. A Grumbloo's life is a quarter shorter. Time away of more \
-               than half an hour counts as a full night's sleep.";
+               training while tired take time away. A care mistake is leaving it starving, miserable or with \
+               nowhere left to poop for 10 minutes while you're at the computer. A Grumbloo's life is a quarter \
+               shorter. Time away of more than half an hour counts as a full night's sleep.";
     if p.elderly_at(now) {
         format!("In its twilight years: about {left} left before it retires. It moves slower and gains less from training.\n{tip}")
     } else {
@@ -806,7 +828,7 @@ mod tests {
     fn run(g: &mut Game, secs: u64, mut done: impl FnMut(&Game) -> bool) -> (u64, Vec<Event>) {
         let mut seen = Vec::new();
         for s in 0..secs {
-            seen.extend(g.second(NOW + s, true, false));
+            seen.extend(g.second(NOW + s, true, Presence::Here));
             for _ in 0..10 {
                 if g.battle.is_some() {
                     seen.extend(g.battle_tick(true));
@@ -948,19 +970,19 @@ mod tests {
         let mut g = game(Species::Blop);
         g.pet.stage_since = NOW - 10 * 3600;
         g.command(CMD_BATTLE, NOW);
-        g.second(NOW, true, false);
+        g.second(NOW, true, Presence::Here);
         assert_eq!(g.pet.species, Species::Blop, "mustn't evolve mid-battle");
         g.battle = None;
         g.act = Act::Idle;
-        g.second(NOW, false, false);
+        g.second(NOW, false, Presence::Here);
         assert_eq!(g.pet.species, Species::Blop, "mustn't evolve mid-air");
-        g.second(NOW, true, false);
+        g.second(NOW, true, Presence::Here);
         assert_ne!(g.pet.species, Species::Blop);
 
         let mut old = game(Species::Raptin);
         old.pet.born = NOW - 60 * 86_400;
-        assert!(!old.second(NOW, false, false).contains(&Event::Retire), "not mid-air");
-        assert!(old.second(NOW, true, false).contains(&Event::Retire));
+        assert!(!old.second(NOW, false, Presence::Here).contains(&Event::Retire), "not mid-air");
+        assert!(old.second(NOW, true, Presence::Here).contains(&Event::Retire));
     }
 
     #[test]
@@ -968,7 +990,7 @@ mod tests {
         let mut g = game(Species::Blop);
         g.pet.stage_since = NOW - 10 * 3600; // long overdue
         g.command(CMD_TRAIN + 1, NOW);
-        g.second(NOW, true, false);
+        g.second(NOW, true, Presence::Here);
         assert_eq!(g.pet.species, Species::Blop, "mustn't evolve mid-drill");
         run(&mut g, TRAIN_SECS + 10, |g| g.pet.species != Species::Blop);
         assert_ne!(g.pet.species, Species::Blop, "evolves once the drill is done");
@@ -990,7 +1012,7 @@ mod tests {
         assert!(g.training() && total(&g.pet.stats) == before && !ev.contains(&Event::Save));
         assert!(g.status_lines(NOW, false).iter().any(|l| l.ends_with("1s left")));
 
-        let ev = g.second(NOW + TRAIN_SECS, true, false);
+        let ev = g.second(NOW + TRAIN_SECS, true, Presence::Here);
         assert!(!g.training() && ev.contains(&Event::Save));
         assert!(total(&g.pet.stats) > before, "news: {}", g.news);
         assert!(g.allowed(CMD_TRAIN));
@@ -1001,7 +1023,7 @@ mod tests {
         let mut g = game(Species::Raptin);
         g.command(CMD_TRAIN, NOW);
         for s in 1..=TRAIN_SECS {
-            g.second(NOW + s, false, false); // being held: `tick` doesn't run, `second` does
+            g.second(NOW + s, false, Presence::Here); // being held: `tick` doesn't run, `second` does
         }
         assert!(!g.training(), "the clock doesn't stop just because you picked it up");
     }
@@ -1023,7 +1045,7 @@ mod tests {
         let mut g = game(Species::Raptin);
         let before = total(&g.pet.stats);
         g.command(CMD_TRAIN, NOW);
-        let ev = g.advance(NOW, NOW + 3600, true, false);
+        let ev = g.advance(NOW, NOW + 3600, true, Presence::Here);
         assert!(!g.training(), "the PC slept through the drill");
         assert!(ev.contains(&Event::Save));
         assert!(total(&g.pet.stats) > before);
@@ -1036,7 +1058,7 @@ mod tests {
         g.command(CMD_TRAIN, NOW);
         g.pet.born = NOW - 60 * 86_400;
         let before = total(&g.pet.stats);
-        assert!(!g.second(NOW, true, false).contains(&Event::Retire), "not mid-drill");
+        assert!(!g.second(NOW, true, Presence::Here).contains(&Event::Retire), "not mid-drill");
         let (_, ev) = run(&mut g, TRAIN_SECS + 1, |g| g.retiring);
         assert!(ev.contains(&Event::Retire), "once it's done");
         assert!(total(&g.pet.stats) > before, "and the drill still counted: {}", g.news);
@@ -1047,17 +1069,17 @@ mod tests {
         let mut g = game(Species::Raptin);
         g.pet.born = NOW - 60 * 86_400;
         g.command(CMD_BATTLE, NOW);
-        assert!(!g.second(NOW, true, false).contains(&Event::Retire), "not mid-battle");
+        assert!(!g.second(NOW, true, Presence::Here).contains(&Event::Retire), "not mid-battle");
         g.battle = None;
         g.act = Act::Idle;
-        assert!(g.second(NOW, true, false).contains(&Event::Retire));
-        assert!(!g.second(NOW + 1, true, false).contains(&Event::Retire), "only announced once");
+        assert!(g.second(NOW, true, Presence::Here).contains(&Event::Retire));
+        assert!(!g.second(NOW + 1, true, Presence::Here).contains(&Event::Retire), "only announced once");
         let old_gen = g.pet.generation;
         g.retire(true, NOW);
         assert_eq!(g.pet.generation, old_gen + 1);
         assert!(!g.retiring);
         assert_eq!(g.pet.born, NOW, "the successor is born at the game's time");
-        let ev: Vec<Event> = (1..300).flat_map(|s| g.second(NOW + s, true, false)).collect();
+        let ev: Vec<Event> = (1..300).flat_map(|s| g.second(NOW + s, true, Presence::Here)).collect();
         assert!(!ev.contains(&Event::Retire), "a brand-new egg must not retire");
     }
 
@@ -1079,18 +1101,18 @@ mod tests {
         let energy = |g: &Game| g.pet.energy;
 
         let e = energy(&g);
-        assert!(g.advance(NOW, NOW, true, false).is_empty(), "no time, nothing happens");
-        assert!(g.advance(NOW, NOW - 50, true, false).is_empty(), "clock went backwards: nothing happens");
+        assert!(g.advance(NOW, NOW, true, Presence::Here).is_empty(), "no time, nothing happens");
+        assert!(g.advance(NOW, NOW - 50, true, Presence::Here).is_empty(), "clock went backwards: nothing happens");
         assert_eq!(energy(&g), e);
 
-        g.advance(NOW, NOW + 1, true, false);
+        g.advance(NOW, NOW + 1, true, Presence::Here);
         assert!((e - energy(&g) - TIRE_RATE).abs() < 1e-4, "one second replayed");
 
         let e = energy(&g);
-        g.advance(NOW + 1, NOW + 121, true, false);
+        g.advance(NOW + 1, NOW + 121, true, Presence::Here);
         assert!((e - energy(&g) - 120.0 * TIRE_RATE).abs() < 1e-3, "120 s replayed second by second");
 
-        g.advance(NOW + 121, NOW + 121 + 1801, true, false);
+        g.advance(NOW + 121, NOW + 121 + 1801, true, Presence::Here);
         assert!(energy(&g) > 99.0, "a long gap counts as a full rest");
     }
 
@@ -1117,7 +1139,7 @@ mod tests {
         let mut g = game(Species::Raptin);
         g.pet.energy = 50.0;
         g.pet.full = 80.0;
-        g.advance(NOW, NOW + 600, true, false); // 10 minutes: caught up, not replayed
+        g.advance(NOW, NOW + 600, true, Presence::Here); // 10 minutes: caught up, not replayed
         assert!(g.pet.energy < 50.0, "10 minutes away isn't a night's sleep");
         assert!((80.0 - g.pet.full - 600.0 * FULL_RATE * 0.5).abs() < 0.05, "half-speed hunger: {}", g.pet.full);
     }
@@ -1127,12 +1149,12 @@ mod tests {
         let mut g = game(Species::Raptin);
         g.pet.born = NOW - 10 * 86_400;
         let back = NOW + 40 * 86_400;
-        let ev = g.advance(NOW, back, true, false);
+        let ev = g.advance(NOW, back, true, Presence::Here);
         assert!(!ev.contains(&Event::Retire), "it waits for you");
         assert_eq!(g.pet.life_left_at(back), GRACE);
         assert!(g.news.contains("waited for you"), "{}", g.news);
         assert!(g.news.contains("evolved"), "and the evolution on return isn't lost: {}", g.news);
-        let ev = g.advance(back, back + 30 * 86_400, true, false);
+        let ev = g.advance(back, back + 30 * 86_400, true, Presence::Here);
         assert!(ev.contains(&Event::Retire), "but only once");
     }
 
@@ -1144,11 +1166,11 @@ mod tests {
         g.pet.energy = 60.0;
         g.pet.next_poop = NOW + 3600;
         let night = 8 * 3600;
-        let ev = g.advance(NOW, NOW + 1, true, true);
+        let ev = g.advance(NOW, NOW + 1, true, Presence::Away);
         assert!(g.pet.asleep, "dozes off when you leave");
         let mut seen = ev;
         for s in 1..night {
-            seen.extend(g.second(NOW + 1 + s, true, true));
+            seen.extend(g.second(NOW + 1 + s, true, Presence::Away));
             assert!(g.pet.asleep, "stays asleep all night ({s} s in), even once rested");
         }
         assert_eq!(g.pet.mistakes, 0, "no care mistakes overnight");
@@ -1156,9 +1178,142 @@ mod tests {
         assert!(g.pet.asleep, "still asleep in the morning, even fully rested");
         assert!(!seen.contains(&Event::Poop), "holds it until you're back");
 
-        let ev = g.second(NOW + night + 1, true, false);
+        let back = NOW + night + 1;
+        let ev = g.second(back, true, Presence::Here);
         assert!(!g.pet.asleep && g.act == Act::Joy, "wakes up happy to see you");
-        assert!(ev.contains(&Event::Poop), "...and then goes");
+        assert!(!ev.contains(&Event::Poop), "and gives you a moment...");
+        let ev: Vec<Event> = (1..=SETTLE_SECS).flat_map(|s| g.second(back + s, true, Presence::Here)).collect();
+        assert_eq!(ev.iter().filter(|&&e| e == Event::Poop).count(), 1, "...before it goes");
+        assert!(!g.second(back + SETTLE_SECS + 1, true, Presence::Here).contains(&Event::Poop), "only the once");
+    }
+
+    /// Drives the game like the shell for `secs` seconds from `from`, with you `you` the whole
+    /// time: a poop lands in `pet.poops` as the shell would put it there. Returns the next second.
+    fn live(g: &mut Game, from: u64, secs: u64, you: Presence) -> u64 {
+        for t in from..from + secs {
+            for e in g.second(t, true, you) {
+                if e == Event::Poop {
+                    g.pet.poops.push((0, 0));
+                }
+            }
+            for _ in 0..10 {
+                g.tick(t);
+            }
+        }
+        from + secs
+    }
+
+    /// A middling day: half fed, half happy, a poop on the ground and another coming. You use the
+    /// computer for a minute, sit idle for nine, then are away for the night.
+    fn leave_for_the_night(g: &mut Game) -> u64 {
+        g.pet.full = 45.0;
+        g.pet.happy = 45.0;
+        g.pet.energy = 80.0;
+        g.pet.poops = vec![(0, 0)];
+        g.pet.next_poop = NOW + 300;
+        let t = live(g, NOW, HERE_WITHIN, Presence::Here);
+        let t = live(g, t, AWAY_AFTER - HERE_WITHIN, Presence::Idle);
+        live(g, t, 8 * 3600, Presence::Away)
+    }
+
+    #[test]
+    fn coming_back_to_a_hungry_monster_leaves_time_to_answer() {
+        let mut g = game(Species::Raptin);
+        let back = leave_for_the_night(&mut g);
+        assert_eq!(g.pet.mistakes, 0, "nothing while you were gone");
+        assert!(g.pet.full <= AWAY_FLOOR && g.pet.happy <= AWAY_FLOOR, "but it's low: {} / {}", g.pet.full, g.pet.happy);
+
+        // You're back but busy, and don't look at it: it runs dry, then calls for a full ten minutes.
+        let mut t = back;
+        while g.pet.mistakes == 0 && t < back + 3600 {
+            t = live(&mut g, t, 1, Presence::Here);
+        }
+        assert_eq!(g.pet.mistakes, 1);
+        assert!(t - back > CALL_SECS as u64 + 60, "first mistake {} s after you came back", t - back);
+
+        // The same morning, but you see to it within five minutes of sitting down.
+        let mut g = game(Species::Raptin);
+        let back = leave_for_the_night(&mut g);
+        let t = live(&mut g, back, 300, Presence::Here);
+        assert!(g.pet.call_left_at(t).is_some(), "it's been calling");
+        g.command(CMD_CLEAN, t);
+        g.command(CMD_FEED, t);
+        let t = live(&mut g, t, MEAL_SECS, Presence::Here);
+        g.command(CMD_PLAY, t);
+        let t = live(&mut g, t, PLAY_SECS, Presence::Here);
+        assert_eq!(g.pet.mistakes, 0);
+        assert!(g.pet.call_left_at(t).is_none() && g.pet.full > RECOVERED && g.pet.happy > RECOVERED);
+    }
+
+    /// The evening ends at 2 a.m. with it half fed, a bit glum and a poop on the ground. The PC
+    /// is off until 1:30 p.m.; the app starts at login and loads the save.
+    fn boot_next_day() -> (Game, u64) {
+        let mut p = game(Species::Mystifur).pet;
+        (p.full, p.happy, p.poops) = (46.0, 19.0, vec![(0, 0)]);
+        let boot = NOW + 11 * 3600 + 1800;
+        let (p, _) = Pet::parse(&p.serialize(0.0, NOW), boot).unwrap();
+        (Game::new(p, 7), boot)
+    }
+
+    /// Lives through seconds with you at the computer until it starts calling. Returns the
+    /// second it started and the one after it.
+    fn until_it_calls(g: &mut Game, from: u64) -> (u64, u64) {
+        let mut t = from;
+        while g.pet.call_left_at(t).is_none() && t < from + 3600 {
+            t = live(g, t, 1, Presence::Here);
+        }
+        (t - 1, t)
+    }
+
+    #[test]
+    fn turning_the_pc_on_isnt_a_care_mistake() {
+        let (mut g, boot) = boot_next_day();
+        let mistakes = g.pet.mistakes;
+        assert!(!g.pet.asleep && g.pet.full <= AWAY_FLOOR && g.pet.happy <= AWAY_FLOOR, "awake, hungry and glum");
+        assert_eq!(g.pet.call_left_at(boot), None, "but not calling yet");
+
+        // You get straight to work and never look at it: it runs dry, then calls for ten minutes.
+        let (started, mut t) = until_it_calls(&mut g, boot);
+        assert!(started > boot);
+        assert_eq!(g.pet.call_left_at(t).map(|(need, _)| need), Some(Need::Fun), "hunger makes it miserable first");
+        while g.pet.mistakes == mistakes && t < started + 3600 {
+            t = live(&mut g, t, 1, Presence::Here);
+        }
+        assert_eq!(t - started, CALL_SECS as u64, "only once its call has gone unanswered for ten minutes");
+
+        // Answered with a minute to spare, no harm done.
+        let (mut g, boot) = boot_next_day();
+        let (_, t) = until_it_calls(&mut g, boot);
+        let t = live(&mut g, t, CALL_SECS as u64 - 60, Presence::Here);
+        g.command(CMD_PLAY, t);
+        let t = live(&mut g, t, PLAY_SECS, Presence::Here);
+        g.command(CMD_FEED, t);
+        live(&mut g, t, MEAL_SECS, Presence::Here);
+        assert_eq!(g.pet.mistakes, mistakes);
+    }
+
+    #[test]
+    fn a_full_pile_doesnt_count_down_while_it_sleeps() {
+        let mut g = game(Species::Raptin);
+        g.pet.poops = vec![(0, 0); MAX_POOPS];
+        g.pet.next_poop = NOW + SETTLE_SECS;
+        g.pet.energy = 0.0;
+        let t = live(&mut g, NOW, SETTLE_SECS, Presence::Here); // dozes off straight away
+        let t = live(&mut g, t, CALL_SECS as u64, Presence::Here);
+        assert!(g.pet.asleep);
+        assert_eq!((g.pet.pile_for, g.pet.mistakes, g.pet.call_left_at(t)), (0, 0, None), "it just holds on");
+    }
+
+    #[test]
+    fn idle_at_the_desk_a_call_waits_for_you_to_look_up() {
+        let mut g = game(Species::Raptin);
+        g.pet.happy = 0.0;
+        let t = live(&mut g, NOW, CALL_SECS as u64 - 1, Presence::Here);
+        let t = live(&mut g, t, AWAY_AFTER - HERE_WITHIN, Presence::Idle); // reading, not touching anything
+        assert_eq!(g.pet.mistakes, 0);
+        assert_eq!(g.pet.call_left_at(t).map(|(_, left)| left), Some(1));
+        live(&mut g, t, 1, Presence::Here);
+        assert_eq!(g.pet.mistakes, 1);
     }
 
     #[test]
@@ -1166,10 +1321,10 @@ mod tests {
         let mut g = game(Species::Raptin);
         g.pet.energy = 30.0;
         for s in 0..20 * 60 {
-            g.second(NOW + s, true, true);
+            g.second(NOW + s, true, Presence::Away);
         }
         assert!(g.pet.asleep && g.pet.energy < 100.0, "a 20-minute break isn't enough to be rested");
-        g.second(NOW + 20 * 60, true, false);
+        g.second(NOW + 20 * 60, true, Presence::Here);
         assert!(!g.pet.asleep, "you're back, so it's up even though it's not fully rested");
         assert_eq!(g.act, Act::Joy);
     }
@@ -1178,7 +1333,7 @@ mod tests {
     fn leaving_mid_battle_doesnt_doze_it_off() {
         let mut g = game(Species::Raptin);
         g.command(CMD_BATTLE, NOW);
-        g.second(NOW + 1, true, true);
+        g.second(NOW + 1, true, Presence::Away);
         assert!(!g.pet.asleep && g.battle.is_some());
     }
 
@@ -1187,7 +1342,7 @@ mod tests {
         let mut g = game(Species::Raptin);
         g.pet.energy = 100.0;
         g.command(CMD_SLEEP, NOW);
-        g.second(NOW + 1, true, false);
+        g.second(NOW + 1, true, Presence::Here);
         assert!(g.pet.asleep, "lights out must actually put it to bed");
         g.command(CMD_SLEEP, NOW + 2);
         assert!(!g.pet.asleep, "and Wake up wakes it");
@@ -1324,13 +1479,42 @@ mod tests {
     }
 
     #[test]
-    fn full_poop_pile_is_a_care_mistake() {
+    fn a_full_pile_is_a_call_too() {
+        let full_pile = || {
+            let mut g = game(Species::Raptin);
+            g.pet.poops = vec![(0, 0); MAX_POOPS];
+            g.pet.next_poop = NOW + SETTLE_SECS; // due once the app's start-up grace is over
+            (live(&mut g, NOW, SETTLE_SECS, Presence::Here), g)
+        };
+
+        // Cleaned up in time: it goes as normal, no harm done.
+        let (t, mut g) = full_pile();
+        let t = live(&mut g, t, CALL_SECS as u64 - 1, Presence::Here);
+        assert_eq!((g.pet.mistakes, g.pet.poops.len()), (0, MAX_POOPS), "holding on");
+        assert!(g.status_lines(t, false).iter().any(|l| l.starts_with("⚠ Needs cleaning up\t1s")));
+        g.command(CMD_CLEAN, t);
+        live(&mut g, t, 1, Presence::Here);
+        assert_eq!((g.pet.mistakes, g.pet.poops.len(), g.pet.next_poop, g.pet.pile_for), (0, 1, 0, 0));
+
+        // Time idle at the desk doesn't count, but ten minutes of ignoring it does, once.
+        let (t, mut g) = full_pile();
+        let t = live(&mut g, t, AWAY_AFTER - HERE_WITHIN, Presence::Idle);
+        assert_eq!(g.pet.pile_for, 0);
+        let happy = g.pet.happy;
+        let t = live(&mut g, t, CALL_SECS as u64, Presence::Here);
+        assert_eq!((g.pet.mistakes, g.pet.poops.len(), g.pet.next_poop, g.pet.pile_for), (1, MAX_POOPS, 0, 0));
+        assert!(happy - g.pet.happy > 10.0, "and it's upset about it");
+        live(&mut g, t, CALL_SECS as u64, Presence::Here);
+        assert_eq!(g.pet.mistakes, 1, "it gave up waiting: that's the one mistake");
+    }
+
+    #[test]
+    fn starting_the_app_gives_a_moment_before_an_overdue_poop() {
         let mut g = game(Species::Raptin);
-        g.pet.poops = vec![(0, 0); MAX_POOPS];
-        g.pet.next_poop = NOW;
-        let ev = g.second(NOW, true, false);
-        assert!(!ev.contains(&Event::Poop));
-        assert_eq!(g.pet.mistakes, 1);
+        g.pet.next_poop = NOW - 3600; // came due while the app was closed
+        assert!(!g.second(NOW, true, Presence::Here).contains(&Event::Poop));
+        let ev: Vec<Event> = (1..=SETTLE_SECS).flat_map(|s| g.second(NOW + s, true, Presence::Here)).collect();
+        assert!(ev.contains(&Event::Poop));
     }
 
     #[test]
@@ -1407,11 +1591,11 @@ mod tests {
         g.pet.full = 30.0;
         g.command(CMD_FEED, NOW);
         for s in 0..MEAL_SECS {
-            g.second(NOW + s, true, true);
+            g.second(NOW + s, true, Presence::Away);
             assert!(!g.pet.asleep, "dozed off mid-meal ({s} s in)");
         }
         assert!(g.care.is_none() && g.pet.full > 60.0, "full {}", g.pet.full);
-        g.second(NOW + MEAL_SECS, true, true);
+        g.second(NOW + MEAL_SECS, true, Presence::Away);
         assert!(g.pet.asleep, "then naps");
     }
 
@@ -1427,7 +1611,7 @@ mod tests {
         let mut g = game(Species::Raptin);
         g.pet.happy = 50.0;
         g.command(CMD_PLAY, NOW);
-        g.advance(NOW, NOW + 600, true, false);
+        g.advance(NOW, NOW + 600, true, Presence::Here);
         assert!(g.care.is_none());
         assert!(g.pet.happy > 70.0 && g.pet.energy < 93.0, "happy {} energy {}", g.pet.happy, g.pet.energy);
     }
