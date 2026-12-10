@@ -429,7 +429,7 @@ impl Drill {
             Drill::Run => "Run\tSpeed, Stamina",
             Drill::Lift => "Lift\tPower, Defense",
             Drill::Endure => "Endure\tDefense, Stamina",
-            Drill::Study => "Study\tWisdom, Speed",
+            Drill::Study => "Study\tWisdom, Defense",
             Drill::Swim => "Swim\tStamina, Power",
         }
     }
@@ -444,7 +444,7 @@ impl Drill {
             Drill::Run => (SPD, STA),
             Drill::Lift => (POW, DEF),
             Drill::Endure => (DEF, STA),
-            Drill::Study => (WIS, SPD),
+            Drill::Study => (WIS, DEF),
             Drill::Swim => (STA, POW),
         }
     }
@@ -791,6 +791,34 @@ mod tests {
         assert_eq!(outcome(&f(-4, 50), &f(1, 50), 3), Some(false), "knocked out");
         assert_eq!(outcome(&f(30, 100), &f(20, 50), MAX_TURNS), Some(false), "30% < 40% at time-out");
         assert_eq!(outcome(&f(40, 100), &f(20, 50), MAX_TURNS), Some(true), "tie at time-out goes to me");
+    }
+
+    #[test]
+    fn every_rookie_branch_has_a_drill_that_steers_toward_it() {
+        use Species::*;
+        // A Rookie branches on one stat against another, so each side needs a drill that
+        // raises it without also raising its rival.
+        for (sp, a, b) in [(Raptin, POW, DEF), (Fluffin, SPD, WIS), (Shellby, DEF, STA)] {
+            for (want, rival) in [(a, b), (b, a)] {
+                let found = Drill::ALL.iter().find(|d| {
+                    let (main, side) = d.stats();
+                    (main == want || side == want) && main != rival && side != rival
+                });
+                let Some(&d) = found else {
+                    panic!("{sp:?}: no drill raises {} without {}", STAT_NAMES[want], STAT_NAMES[rival])
+                };
+                // And training it really does tip the branch.
+                let mut s = [60; 5];
+                s[rival] += 1;
+                let before = evolution(sp, &s, 0, 0);
+                let mut rng = Rng(7);
+                for _ in 0..10 {
+                    train(d, sp, &mut s, 100.0, false, &mut rng);
+                }
+                let after = evolution(sp, &s, 0, 0);
+                assert_ne!(before, after, "{sp:?}: {} didn't change its branch", d.name());
+            }
+        }
     }
 
     #[test]
